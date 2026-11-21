@@ -779,10 +779,13 @@ class Daemon:
                     _hit, _text, _dist = await asyncio.get_event_loop() \
                         .run_in_executor(None, self.wake_asr.check, pcm)
                     if _hit:
-                        log.info("wake/asr-detected keyword=%s dist=%d text=%s",
+                        log.info("wake/asr-detected keyword=%s dist=%.1f text=%s",
                                  self.wake_asr.keyword, _dist, _text)
                         self._on_wake(f"{self.wake_asr.keyword}(asr)")
                         return
+                    if _dist >= 0:
+                        log.info("wake/asr-skip dist=%.1f dur=%.0fms text=%s",
+                                 _dist, dur_ms, _text)
                 log.info("asr skip（loop=%s，段 %dms 不在对话中）",
                          self.voiceloop.state, dur_ms)
                 return

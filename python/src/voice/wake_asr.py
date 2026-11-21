@@ -28,12 +28,19 @@ _INITIALS = ("zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l",
 
 
 def _strip_tone(s: str) -> str:
+    """去声调；ü 系（预组 ǖǘǚǜ NFD 后分音符随调号一起被剥）映射为 v。"""
+    s = (s.replace("ǖ", "v").replace("ǘ", "v")
+          .replace("ǚ", "v").replace("ǜ", "v").replace("ü", "v"))
     return "".join(c for c in unicodedata.normalize("NFD", s)
                    if unicodedata.category(c) != "Mn")
 
 
 def _split_syllables(pinyin: str) -> list[str]:
-    """声母边界切音节（输入为无声调拼音连写串）。"""
+    """声母边界切音节；纯鼻音碎片（n/g/ng）并回前一音节的韵尾。
+
+    2026-11-21 bugfix：'ping' 曾被切成 pi+n+g（n/g 在声母切集里），
+    含鼻音韵尾的转写全部错位打分——真声实测 dist 虚高 2 分的根因。
+    """
     cuts = [0]
     i = 1  # 0 位必属首音节
     while i < len(pinyin):
@@ -44,7 +51,14 @@ def _split_syllables(pinyin: str) -> list[str]:
         if pinyin[i] in "bpmfdtnlgkhjqxzcsyw":
             cuts.append(i)
         i += 1
-    return [pinyin[a:b] for a, b in zip(cuts, cuts[1:] + [len(pinyin)])]
+    sylls = [pinyin[a:b] for a, b in zip(cuts, cuts[1:] + [len(pinyin)])]
+    merged: list[str] = []
+    for s in sylls:
+        if s in ("n", "g", "ng") and merged:   # 鼻音韵尾碎片归并
+            merged[-1] += s
+        else:
+            merged.append(s)
+    return merged
 
 
 def _edit(a: str, b: str) -> int:
@@ -60,6 +74,63 @@ def _edit(a: str, b: str) -> int:
     return d[n]
 
 
+# ---------- P9-2b 音位学度量（2026-11-21 三次真声实测驱动） ----------
+# 字符编辑距离对"韵母家族内漂移"过苛：ka-pi(ng)-ba(i)-b(a) 每音节只差一丝
+# 却记满 4 分全漏。改为声母按发音部位分组、韵母按元音家族分组，组内差 0.5。
+
+_INITIAL_CLASS = [
+    set("bpmf"), set("dtnl"), set("gkh"), set("jqx"),
+    set("zhchshr"), set("zcs"), set("yw"),
+]
+_VOWEL_FAMILY = [
+    {"a", "ai", "ao", "an", "ang"},
+    {"i", "ie", "iu", "in", "ing", "v"},          # ü→v，近 i
+    {"e", "ei", "en", "eng", "er"},
+    {"o", "ou", "ong"},
+    {"u", "ua", "uo", "un", "uai", "uei", "uang"},
+]
+
+
+def _split_syllable(s: str) -> tuple[str, str]:
+    """单音节 → (声母, 韵母)；无声母时声母为空串。"""
+    for ini in ("zh", "ch", "sh"):
+        if s.startswith(ini):
+            return ini, s[2:]
+    if s and s[0] in "bpmfdtnlgkhjqxzcsyw":
+        return s[0], s[1:]
+    return "", s
+
+
+def _initial_score(a: str, b: str) -> float:
+    if a == b:
+        return 0.0
+    for cls in _INITIAL_CLASS:
+        if a in cls and b in cls:
+            return 0.5
+    return 1.0
+
+
+def _final_score(a: str, b: str) -> float:
+    if a == b:
+        return 0.0
+    fa, fb = a.replace("ü", "v"), b.replace("ü", "v")
+    for fam in _VOWEL_FAMILY:
+        if fa in fam and fb in fam:
+            return 0.5
+    if fa and fb and (fa[-1] == fb[-1] or fa[0] == fb[0]):
+        return 0.75   # 共享主元音（ing/i、ao/a）的近亲
+    return 1.0
+
+
+def _syllable_sim(a: str, b: str) -> float:
+    ia, fa = _split_syllable(a)
+    ib, fb = _split_syllable(b)
+    s = 0.0
+    if ia or ib:
+        s += _initial_score(ia, ib)
+    return s + _final_score(fa, fb)
+
+
 class WakeAsr:
     """KWS 漏检兜底：闲时段 PCM → 自由转写 → 拼音模糊匹配唤醒词。"""
 
@@ -68,7 +139,7 @@ class WakeAsr:
 
         w = cfg["wake"]
         self.enabled = bool(w.get("asr_fallback", False))
-        self.max_dist = int(w.get("asr_dist", 2))
+        self.max_dist = float(w.get("asr_dist", 2.0))
         if not self.enabled:
             log.info("wake-asr 兜底未启用（wake.asr_fallback=false）")
             return
@@ -117,13 +188,14 @@ class WakeAsr:
         best = self._match(text)
         return best <= self.max_dist, text, best
 
-    def _match(self, pinyin_text: str) -> int:
+    def _match(self, pinyin_text: str) -> float:
+        """P9-2b：滑窗音位学距离（声母组+韵母族），满分≤max_dist 判中。"""
         sylls = _split_syllables(_strip_tone(pinyin_text))
         if len(sylls) < len(self.key):
-            return 99
-        best = 99
+            return 99.0
+        best = 99.0
         for st in range(len(sylls) - len(self.key) + 1):
-            d = sum(_edit(a, b) for a, b in
+            d = sum(_syllable_sim(a, b) for a, b in
                     zip(sylls[st:st + len(self.key)], self.key))
             best = min(best, d)
         return best
