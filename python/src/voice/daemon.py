@@ -151,6 +151,14 @@ class Daemon:
         self.kws = KwsEngine(cfg)
         self._beep_busy = False
 
+        # P9-2 ASR 兜底唤醒（2026-11-21）：KWS 漏检的闲时段本地转写+拼音模糊匹配
+        self.wake_asr = None
+        try:
+            from .wake_asr import WakeAsr
+            self.wake_asr = WakeAsr(cfg)
+        except Exception as e:  # noqa: BLE001
+            log.warning("wake-asr 初始化失败（兜底停用）: %s", e)
+
         # Phase 4：ASR（P4-2 只用 bailian qwen3-asr-flash，无 fallback）
         self.asr = None
         self._asr_inflight = False
@@ -763,6 +771,18 @@ class Daemon:
                         and self.voiceloop.state == "idle"
                         and self.miss_band[0] <= dur_ms / 1000 <= self.miss_band[1]):
                     self._capture_miss(pcm, dur_ms, ts_wall)
+                # P9-2 ASR 兜底唤醒：KWS 没中（loop 仍 idle）→ 本地转写+模糊
+                # 匹配（执行器跑，~0.4s；命中走 _on_wake 与 KWS 唤醒同路）
+                if (self.wake_asr is not None and self.wake_asr.enabled
+                        and self.voiceloop.state == "idle"
+                        and self.miss_band[0] <= dur_ms / 1000 <= self.miss_band[1]):
+                    _hit, _text, _dist = await asyncio.get_event_loop() \
+                        .run_in_executor(None, self.wake_asr.check, pcm)
+                    if _hit:
+                        log.info("wake/asr-detected keyword=%s dist=%d text=%s",
+                                 self.wake_asr.keyword, _dist, _text)
+                        self._on_wake(f"{self.wake_asr.keyword}(asr)")
+                        return
                 log.info("asr skip（loop=%s，段 %dms 不在对话中）",
                          self.voiceloop.state, dur_ms)
                 return
