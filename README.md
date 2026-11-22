@@ -7,6 +7,7 @@
 - **桥**：`GET/POST /voice-bridge/{stream,event}`——engine(Python) 与 DSH agent 会话的 SSE+POST 中继（流式 chunk→TTS）；`session/event` 订阅挂插件根 ctx（agent 实例换载免疫，2026-09-19）
 - **会话**：固定 `jarvis-voice`，live→resume→create 跨重启续聊
 - **引擎生命周期托管**：boot 探活自动拉起 daemon（detached，不随 agent 会话死）；面板探到离线也会自愈；UI 一键重启
+- **播报反馈音**：唤醒命中随机播一句应答词（收到/我在/在呢…，`assets/ack-cache/`，`scripts/tts-cache.py --ack-only` 渲染；缺素材回落单声 beep）+ 播报收尾一记结束音（`assets/tts-end.wav`，`scripts/gen-cues.py`）——用来区分"已经播完"与"TTS 还在合成"；工具间隙（agent 流未结束）与被打断时不响
 - **面板**（设置页「语音助手」，6 个 tab）：
   - 状态：引擎/桥接实时监控（2s）+ 停止播报 / 重启引擎 + 当前 Agent
   - 语音：ASR 模型·热词 / TTS 音量 / 断句静默（热生效）/ 等待音乐开关·音量·试听（音色属 Agent 档案，本页不再出现）
@@ -17,7 +18,7 @@
 - **Agent 机制**：档案存 `config/voice-agents.json`（插件拥有）；人设 preset `~/.dsh/.agent-presets/jarvis-voice/`（插件幂等生成，仅 persona 一行，text 为 `{{voice_persona}}`/`{{voice_output_rules}}` 模板）——插件注册两个全局提示词变量按轮渲染，切换 Agent 只改 JSON，下一轮生效，不动 preset/会话
 - **上下文管理**：compaction-basic 以 auto:false 子插件挂载（本部署宿主层禁用了它，voice 会话原无压缩），触发策略自管；清空 = 归档会话目录空白重建（.bak 可找回）
 - **配置写入**：host RPC → daemon `config/get|set` 白名单；能热改的即时生效（音量/音色/等待音乐），其余保注释写回 `config/voice.toml` 并提示需重启
-- **面板 RPC**：`status / config/* / engine/{stop,restart,preview} / music/preview / wake/{get,set} / log/tail / context/* / agents/{list,save,delete,activate,migrate} / common/set`（log/tail 直读 `logs/voice.log` 尾部 256KB，引擎离线也可读；agents/activate 会向引擎下发 tts.preset+tts.voice 热切；wake/set 校验通过即写 keywords 文件并自重启加载）
+- **面板 RPC**：`status / config/* / engine/{stop,restart,preview} / music/preview / wake/{get,set,ack} / log/tail / context/* / agents/{list,save,delete,activate,migrate} / common/set`（log/tail 直读 `logs/voice.log` 尾部 256KB，引擎离线也可读；agents/activate 会向引擎下发 tts.preset+tts.voice 热切；wake/set 校验通过即写 keywords 文件并自重启加载）
 
 ## 安装
 

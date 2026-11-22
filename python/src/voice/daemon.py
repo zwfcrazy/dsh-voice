@@ -11,6 +11,7 @@ import base64
 import json
 import logging
 import os
+import random
 import signal
 import sys
 import time
@@ -150,6 +151,10 @@ class Daemon:
         self.ring = RingBuffer(r["seconds"], a["sample_rate"], a["channels"])
         self.kws = KwsEngine(cfg)
         self._beep_busy = False
+        # 唤醒应答词（2026-11-22 用户需求）：命中后随机播一句预合成应答，
+        # 替代原来的单声「嘀」。素材由 scripts/tts-cache.py 渲染进 [wake] ack_dir。
+        self._acks = self._load_wake_acks()
+        self._last_ack: Path | None = None
 
         # P9-2 ASR 兜底唤醒（2026-11-21）：KWS 漏检的闲时段本地转写+拼音模糊匹配
         self.wake_asr = None
@@ -182,6 +187,7 @@ class Daemon:
         # 2026-09-20 P7c 前置：唤醒词换词（生成+校验+落盘+自重启）
         self.hub.register_rpc("wake/get", self._rpc_wake_get)
         self.hub.register_rpc("wake/set", self._rpc_wake_set)
+        self.hub.register_rpc("wake/ack", self._rpc_wake_ack)
         self._cpu_last = self._cpu_sample()
 
         # Phase 5：TTS 播放队列（P5-1 cosyvoice 单线 + P5-2 话术兜底）
@@ -560,6 +566,24 @@ class Daemon:
             pass
         return {"ok": True, "keyword": w.get("keyword"),
                 "line": line, "file": str(self.kws.keywords_file)}
+
+    def _rpc_wake_ack(self, audition: bool = True, **_) -> dict:
+        """唤醒应答词：列出素材 / 试听一条（面板与自测用）。
+
+        audition=false 只回报词表；true 时重扫目录并随机播一条。
+        """
+        self._acks = self._load_wake_acks()
+        if not audition:
+            return {"ok": True, "count": len(self._acks),
+                    "files": [p.name for p in self._acks]}
+        if self.speaker is None:
+            return {"ok": False, "error": "tts 未启用"}
+        ack = self._pick_wake_ack()
+        if ack is None:
+            return {"ok": False, "error": "无应答词素材（[wake] ack_dir 为空）"}
+        self._last_ack = ack
+        played = self._tts_call(self.speaker.beep(ack), timeout=3.0)
+        return {"ok": bool(played), "file": ack.name, "count": len(self._acks)}
 
     def _rpc_wake_set(self, phrase: str = "", **_) -> dict:
         """换唤醒词：pypinyin 生成「声母+带调韵母」token → tokens.txt 词表
@@ -946,40 +970,74 @@ class Daemon:
                 "type": "level", "dbfs": round(float(self._level_dbfs), 1),
                 "prob": round(prob, 3), "active": speech}))
 
+    def _load_wake_acks(self) -> list[Path]:
+        """扫 [wake] ack_dir 里的应答词素材（默认 assets/ack-cache）。"""
+        w = self.cfg.get("wake") or {}
+        if not w.get("ack_enabled", True):
+            return []
+        d = Path(str(w.get("ack_dir", "assets/ack-cache")))
+        if not d.is_absolute():
+            d = Path(REPO_ROOT) / d
+        paths = sorted(p for p in d.glob("*.wav") if p.is_file())
+        if paths:
+            log.info("wake 应答词 %d 条：%s", len(paths),
+                     " ".join(p.stem for p in paths))
+        else:
+            log.info("wake 应答词为空（%s），回落 confirm_sound", d)
+        return paths
+
+    def _pick_wake_ack(self) -> Path | None:
+        """随机挑一条应答词；多条时避免与上一条连播（听着像卡带）。"""
+        if not self._acks:
+            return None
+        if len(self._acks) == 1:
+            return self._acks[0]
+        pool = [p for p in self._acks if p != self._last_ack]
+        return random.choice(pool or self._acks)
+
     def _on_wake(self, keyword: str) -> None:
-        """唤醒命中：事件广播 + 确认提示音（判据 2）。"""
+        """唤醒命中：事件广播 + 应答反馈。
+
+        2026-11-22 用户需求：原来是一声「嘀」，现在随机播一句应答词
+        （收到/我在/在呢…），素材缺失时才回落 confirm_sound 单声提示音。
+        """
         now = time.time()
         log.info("wake/detected keyword=%s #%d", keyword, self.kws.hits)
         asyncio.ensure_future(self.hub.broadcast({
             "type": "wake/detected", "keyword": keyword,
             "t": round(now - self.t0_wall, 3), "ts": now,
             "seq": self.kws.hits, "source": self.source}))
-        snd = self.cfg["wake"].get("confirm_sound", "")
-        if snd and not self._beep_busy:
-            path = Path(snd)
-            if not path.is_absolute():
-                path = Path(REPO_ROOT) / path
-            if path.is_file():
-                if self.speaker is not None and self.speaker.sink_mode == "hfp":
-                    # hfp：走播放管道（零 fork 死锁面、不被在飞 ASR 卡住——
-                    # 2026-09-11 实测 paplay+guard 路径唤醒确认音延迟最多 5s）
-                    self._beep_busy = True
-                    async def _beep_done():
-                        try:
-                            await self.speaker.beep(path)
-                        finally:
-                            self._beep_busy = False
-                    asyncio.ensure_future(_beep_done())
-                else:
-                    asyncio.ensure_future(self._play_beep(path))
+        path = self._pick_wake_ack()
+        if path is None:
+            snd = self.cfg["wake"].get("confirm_sound", "")
+            if snd:
+                path = Path(snd)
+                if not path.is_absolute():
+                    path = Path(REPO_ROOT) / path
+        if path is None or self._beep_busy or not path.is_file():
+            return
+        self._last_ack = path
+        log.info("wake/ack %s", path.name)
+        if self.speaker is not None and self.speaker.sink_mode == "hfp":
+            # hfp：走播放管道（零 fork 死锁面、不被在飞 ASR 卡住——
+            # 2026-09-11 实测 paplay+guard 路径唤醒确认音延迟最多 5s）
+            self._beep_busy = True
+            async def _beep_done():
+                try:
+                    await self.speaker.beep(path)
+                finally:
+                    self._beep_busy = False
+            asyncio.ensure_future(_beep_done())
+        else:
+            asyncio.ensure_future(self._play_beep(path))
 
     async def _play_beep(self, path: Path) -> None:
-        """wake 确认音（a2dp 模式 paplay 路径）。
+        """唤醒反馈音（a2dp 模式 paplay 路径；应答词/兜底 beep 共用）。
 
         paplay 的 fork 若撞上执行器线程内的 glibc getaddrinfo
         （解析器锁 × fork），会死锁事件循环（2026-09-06 实测阻塞 ~40s）。
         对策：fork 前等 ASR **或 TTS 合成**在飞窗口结束。
-        蜂鸣只是 UX 反馈，延迟 1–2s 可接受；超时则跳过本次（宁无声不卡死）。
+        反馈音只是 UX 提示，延迟 1–2s 可接受；超时则跳过本次（宁无声不卡死）。
         """
         self._beep_busy = True
         try:

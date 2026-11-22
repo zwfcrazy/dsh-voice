@@ -63,11 +63,28 @@ class AudioRouter:
         while time.time() - t0 < timeout_s:
             for s in p.sink_list():
                 if (getattr(s, "name", "") or "").lower().startswith(pre):
+                    self._warn_if_silent(s)
                     return s.name
             time.sleep(0.1)
         return None
 
     # ---- 对外接口（阻塞，放线程池） ----
+    @staticmethod
+    def _warn_if_silent(s) -> None:
+        """输出设备静音/零音量时告警。
+
+        2026-11-22 事故：配置被临时指向板载 mailbox sink（Mute=yes）做升级验证，
+        之后忘了改回——播报、唤醒应答词全部无声，而日志里 tts done/bytes 一切
+        正常，排查只能靠录 sink monitor。开机自检把这种情况喊出来。
+        """
+        if getattr(s, "mute", 0):
+            log.warning("输出 sink 处于静音（播报将无声）：%s", s.name)
+            return
+        vol = getattr(getattr(s, "volume", None), "value_flat", 1.0)
+        if vol < 0.05:
+            log.warning("输出 sink 音量近零（%.0f%%，播报几乎无声）：%s",
+                        vol * 100, s.name)
+
     def hfp_sink(self) -> str:
         """定位当前 HFP sink 名（**不切 profile**；P6-1 hfp-only 播放用）。
 
@@ -83,12 +100,14 @@ class AudioRouter:
             with self._pulse() as p:
                 for s in p.sink_list():
                     if s.name == want:
+                        self._warn_if_silent(s)
                         return want
             raise RuntimeError(f"配置的 sink 不存在: {want}")
         with self._pulse() as p:
             pre = "bluez_output." + self.mac.replace(":", "_").lower()
             for s in p.sink_list():
                 if (getattr(s, "name", "") or "").lower().startswith(pre):
+                    self._warn_if_silent(s)
                     return s.name
         raise RuntimeError(f"HFP sink 未出现（{self.mac} 已连接？）")
 

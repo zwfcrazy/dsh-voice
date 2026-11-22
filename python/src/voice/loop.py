@@ -167,7 +167,10 @@ class VoiceLoop:
         self._idle_after_speak = False    # 错误播报后直接回 idle（判据 3/5：不进 followup）
         self._outcome_override = ""       # 错误播报轮的真实结局（tts 收尾时结算 turn）
         self._seg_start_ts = 0.0          # 最近 vad/start 时刻（followup 新轮基准）
-        self._wake_pending_woken = False  # 本段来自 woken（纯唤醒词保持重听）
+        # 本轮自唤醒以来是否已收到有效指令（2026-11-22 修复：原来用"本段来自
+        # woken"标记判纯唤醒词段，但唤醒后 VAD 立刻 vad/start → 标记失效 →
+        # 「说了唤醒词又重复一遍」会被当噪声收尾回 idle，用户感觉完全没反应）
+        self._turn_has_cmd = False
         self._metrics: dict = {}
         log.info("loop ready: keyword=%r followup=%ss woken=%ss listening_max=%ss think=%ss",
                  self.wake_keyword, self.followup_window_s, self.woken_timeout_s,
@@ -273,6 +276,7 @@ class VoiceLoop:
         # 开新轮
         self.turn += 1
         self._metrics = {"turn": self.turn, "wake_ts": time.time()}
+        self._turn_has_cmd = False          # 新轮：还没听到有效指令
         self._interrupt_pending = False
         self._idle_after_speak = False
         self._outcome_override = ""
@@ -301,7 +305,6 @@ class VoiceLoop:
             # 已含本转移）→ 立即显示"识别中"（2026-09-11 用户感知：说完
             # 2-3s 才见"思考中"；转写在飞即提示，快档提前 ~1s）
             self._metrics["listen_end_ts"] = time.time()
-            self._wake_pending_woken = (self.state == WOKEN)  # 转移前记来源
             self._disarm()
             self._to(TRANSCRIBING, "transcribing")
             self._arm("thinking", self.think_timeout_s)
@@ -329,25 +332,27 @@ class VoiceLoop:
             self.turn += 1
             self._metrics = {"turn": self.turn,
                              "wake_ts": self._seg_start_ts or time.time()}
-        if self.state == WOKEN:
-            self._wake_pending_woken = True   # 旧时序（无 vad/end 直接 final）
         self._metrics["listen_end_ts"] = self._metrics.get("listen_end_ts") or time.time()
         self._metrics["asr_done_ts"] = time.time()
-        # 剥离句首唤醒词（连说场景）；剥离后为空 = 纯唤醒词段，静默等下一句
+        # 剥离句首唤醒词（连说场景）；剥离后为空 = 纯唤醒词段 / 噪声段
         text = strip_wake_prefix((msg.get("text") or "").strip(),
                                  self.wake_keyword)
         if not text:
-            if self._wake_pending_woken:
-                # woken 期的段（唤醒词段）：保持等真正的指令
-                self._wake_pending_woken = False
+            # 2026-11-22 用户实测修复：唤醒后 VAD 马上升起 vad/start，本轮
+            # 还没收到任何有效指令时出现的"空段"极可能就是用户又把唤醒词
+            # 说了一遍（或应答音被自己的麦收进去）。旧逻辑此时走
+            # empty-asr → idle，表现为"喊了没反应"。改为：继续听，
+            # 由 listening_max_s 兜底收尾。
+            if not self._turn_has_cmd:
                 self._disarm()
-                self._to(WOKEN, "wake-word-only")
-                self._arm("woken", self.woken_timeout_s)
-                log.info("loop: 唤醒词段无指令，继续等（woken）")
+                self._to(LISTENING, "wake-word-only")
+                self._arm("listening", self.listening_max_s)
+                log.info("loop: 纯唤醒词段（本轮尚无指令），继续听")
             else:
                 self._end_turn("empty-asr")       # 判据 4：噪声段静默收尾
                 self._to(IDLE, "empty-asr")
             return
+        self._turn_has_cmd = True
         self._disarm()
         self._to(THINKING, "asr-ok")
         self._arm("thinking", self.think_timeout_s)

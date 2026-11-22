@@ -165,7 +165,7 @@ class WakeAsr:
             tokens=str(mdir / "tokens.txt"), encoder=str(enc),
             decoder=str(dec), joiner=str(joi),
             num_threads=int(w.get("asr_threads", 1)))
-        log.info("wake-asr ready (%.0f ms): %s key=%s dist≤%d",
+        log.info("wake-asr ready (%.0f ms): %s key=%s dist≤%.1f",
                  (_t.monotonic() - t0) * 1000, self.keyword,
                  "-".join(self.key), self.max_dist)
 

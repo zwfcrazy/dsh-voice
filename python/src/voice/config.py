@@ -39,6 +39,21 @@ DEFAULTS = {
     "ring": {
         "seconds": 30,
     },
+    "wake": {
+        "enabled": False,
+        # 2026-11-22：唤醒确认从单声 beep 改为随机播一句预合成应答词
+        # （scripts/tts-cache.py 渲染进 ack_dir）；缺素材时回落 confirm_sound。
+        "ack_enabled": True,
+        "ack_dir": "assets/ack-cache",
+        "confirm_sound": "",
+    },
+    "tts": {
+        # 2026-11-22：播报结束音——最后一句音频之后补一记短提示音，
+        # 区分「已经播完」与「TTS 还在合成」（此前两者都是静默）。
+        "end_sound": "assets/tts-end.wav",
+        "end_sound_enabled": True,
+        "end_sound_gap_ms": 120,
+    },
     "log": {
         "file": "logs/voice.log",
     },

@@ -46,7 +46,17 @@ refractory_ms = 3000               # 命中后静默期（防一句话双触发�
 vad_gated = true                   # 仅 speech+挂起窗口内解码（CPU+误报面）
 hangover_ms = 1000                 # speech 结束后继续解码的窗口
 threads = 1                        # Pi 4 单线程足够（Phase 2 教训）
-confirm_sound = "assets/wake-confirm.wav"  # 命中提示音（paplay 到默认 sink）
+# 唤醒应答（2026-11-22）：命中后从 ack_dir 随机播一句预合成应答词（收到/我在/
+# 在呢…），替代原来的单声「嘀」。素材：scripts/tts-cache.py --ack-only 渲染；
+# 增删词改该脚本 ACK_PHRASES 后重跑。素材为空时才回落 confirm_sound 单声。
+ack_enabled = true
+ack_dir = "assets/ack-cache"
+confirm_sound = "assets/wake-confirm.wav"  # 兜底提示音（仅应答词缺失时使用）
+# ASR 兜底唤醒的音位学距离阈值（2026-11-22 真人实测标定）：用户真声四连喊的
+# dist 是 1.5/2.5/3.0/3.0，60 段环境音最低 4.5、中位 7.5 → 空档明显，取 3.5。
+# 原默认 2.0 会漏掉 3/4（表现为"喊好几遍没反应"）。误报不是约束（用户定调），
+# 但仍留在空档里以保分离度。仅 wake.asr_fallback = true 时生效。
+asr_dist = 3.5
 
 [asr]                             # ---- 2026-09-19 调研定型（docs/research/
                                    # asr-upgrade-2026-09-16.md，18 句真声 A/B）----
@@ -99,6 +109,11 @@ sink_mode = "hfp"                 # P6-1：hfp = 不切 profile 播 HFP sink（�
                                   # 实测同为 profile 互斥（A2DP 与 HFP 不能同时），且 HFP
                                   # 播放时麦克风在线、自回漏被 AEC 压制 → 维持 hfp 不变
 phrase_dir = "assets/tts-cache"   # P5-2：预合成话术目录（scripts/tts-cache.py 生成）
+# 播报结束音（2026-11-22）：最后一句音频之后补一记短提示音（默认 220ms 双音），
+# 区分「已经播完」和「TTS 还在合成、只是还没出声」。素材：scripts/gen-cues.py。
+end_sound_enabled = true
+end_sound = "assets/tts-end.wav"
+end_sound_gap_ms = 120            # 语音与提示音之间留的静音，0 = 紧贴
 key_env = "DASHSCOPE_API_KEY"
 
 [music]                             # ---- 2026-09-20 思考等待音乐：模型思考+TTS

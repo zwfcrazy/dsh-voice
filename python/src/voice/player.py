@@ -75,6 +75,15 @@ class Speaker:
         self._music_task: asyncio.Task | None = None
         self._music_pcm: bytes | None = None   # 惰性加载（重采样到管道 rate）
         self._worker_busy = False        # worker 正在处理队列项（音乐让位/独占判定）
+        # 播报结束音（2026-11-22 用户需求）：最后一句之后再写一记短提示音，
+        # 让"已经播完"和"TTS 还在合成、只是没出声"在听觉上可区分。
+        # 写进同一个 pw-cat 会话（不新开会话）：a2dp 模式免二次切 profile，
+        # 且写完再排空/收尾，tts/done 天然落在提示音播完之后。
+        self.end_sound_enabled = bool(t.get("end_sound_enabled", True))
+        self._end_sound_path = REPO_ROOT / str(t.get("end_sound", "assets/tts-end.wav"))
+        self._end_sound_gap_s = float(t.get("end_sound_gap_ms", 120)) / 1000.0
+        self._end_cue_pcm: bytes | None = None
+        self._end_cue_loaded = False
 
     # ---------- 对外（事件循环内调用） ----------
     def start(self) -> None:
@@ -279,6 +288,23 @@ class Speaker:
         except Exception as e:  # noqa: BLE001
             log.warning("beep 读 wav 失败 %s: %s", path, e)
             return None
+
+    def _end_cue(self) -> bytes | None:
+        """播报结束音 PCM（惰性加载一次）。关闭或素材缺失返回 None。"""
+        if self._end_cue_loaded:
+            return self._end_cue_pcm
+        self._end_cue_loaded = True
+        if not self.end_sound_enabled:
+            return None
+        if not self._end_sound_path.is_file():
+            log.warning("结束音素材缺失，跳过：%s", self._end_sound_path)
+            return None
+        self._end_cue_pcm = self._wav_pcm(self._end_sound_path)
+        if self._end_cue_pcm:
+            log.info("tts/end-cue 就绪 %.0fms %s",
+                     len(self._end_cue_pcm) / 2 / self.rate * 1000,
+                     self._end_sound_path.name)
+        return self._end_cue_pcm
 
     # ---------- 流式会话（agent token 流 → 边生成边播，Phase 7 主路径） ----------
     async def stream_begin(self) -> None:
@@ -715,6 +741,23 @@ class Speaker:
                         log.warning("tts 句播放失败（跳过）: %s", e)
                     session_items.append(nxt)
                     continue
+
+                # ---- 结束音：给"这一轮播完了"一个可听标记（2026-11-22 用户需求）----
+                # 就地写进同一会话（不新开）：a2dp 下免二次切 profile，hfp 下无缝。
+                # 只有"本轮真说完"才响：被打断/报错没有"播完"可言；agent 流还没结束
+                # （_streaming，工具间隙 worker 3s 空闲收尾）也不算说完——否则会先响
+                # 一记"结束"再进垫乐等工具，反而误导。
+                cue = self._end_cue()
+                if cue and not self._stop_flag and not self._streaming:
+                    try:
+                        if self._end_sound_gap_s > 0:
+                            await self._write(
+                                b"\x00" * int(self.rate * 2 * self._end_sound_gap_s))
+                        await self._write(cue)
+                        log.info("tts/end-cue %dB after %d items",
+                                 len(cue), len(session_items))
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("结束音播放失败: %s", e)
 
                 # ---- 排空管道（估算播放完所需时间；drain 后 written≈已消费，留 0.5s 管道尾量）----
                 if not self._stop_flag:
