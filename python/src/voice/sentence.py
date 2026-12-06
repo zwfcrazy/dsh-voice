@@ -119,18 +119,30 @@ class SentenceBatcher:
     跨句韵律更连贯；流停顿/结束时 flush() 兜底输出。不再有"最长字符数"
     概念（云端 cosyvoice 单请求约 2000 字符，批远低于此；split_sentences
     的 soft_limit 仅作超长保险丝）。
+
+    P10-1 首批快速通道（2026-12-06）：首批阈值独立为 first_min_chars
+    （默认 16 ≈ 一句短问好）。首批早发早合成早出声，首批收集与剩余
+    文本攒批天然重叠（worker 的 prefetch 管线见 player），后续批仍按
+    min_chars 攒韵律。设 0 = 关闭（回到旧行为）。延迟账（实测
+    2026-12-06）：40 字首批在 qwen ~2.9x 吞吐下收齐要 ~3-6s 才开播；
+    16-26 字首批只要 ~1-2.5s。代价：首批音频短（~4-7s），后续批若
+    追不上会露一次 ~1-2s 句间停顿（远好于让用户干等 3-6s）。
     """
 
-    def __init__(self, min_chars: int = 40):
+    def __init__(self, min_chars: int = 40, first_min_chars: int = 16):
         self.min_chars = min_chars
+        self.first_min_chars = first_min_chars
         self._buf: list[str] = []
         self._n = 0
+        self._emitted = 0    # 已出批数；0 = 首批未出（快速通道判据）
 
     def add(self, sentences: list[str]) -> list[str]:
-        """加入完整句；累计达到 min_chars 立即输出一批（0 或 1 批）。"""
+        """加入完整句；达到当前批阈值立即输出一批（0 或 1 批）。"""
         self._buf.extend(sentences)
         self._n += sum(len(s) for s in sentences)
-        if self._n >= self.min_chars:
+        threshold = (self.first_min_chars if self._emitted == 0
+                     and self.first_min_chars else self.min_chars)
+        if self._n >= threshold:
             return self.flush()
         return []
 
@@ -140,6 +152,7 @@ class SentenceBatcher:
             return []
         out = ["".join(self._buf)]
         self._buf, self._n = [], 0
+        self._emitted += 1
         return out
 
     def clear(self) -> None:

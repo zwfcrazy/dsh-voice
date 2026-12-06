@@ -383,6 +383,11 @@ class Daemon:
 
         return {
             "tts.volume": ("tts", "volume", num(0.05, 1.5), "live", None),
+            # P10-1 首批快速通道（2026-12-06）：首批出批阈值（字，0=关）；
+            # 首批早发早出声，后续批仍按 min_sentence_chars 攒韵律。
+            # batcher 构建期读取，改后需重启引擎。
+            "tts.first_sentence_chars": ("tts", "first_sentence_chars",
+                                         num(0, 60), "restart", None),
             # 2026-09-20 P7c 前置：断句静默可调（用户反馈：说话卡壳时停顿长，
             # 450ms 偏短易截断；上限给到 3s 容忍长停顿）——Segmenter 每帧读
             # min_silence_fr，改属性即热生效，无需重启

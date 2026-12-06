@@ -55,7 +55,11 @@ class Speaker:
         self.idle_flush_s = float(t.get("sentence_idle_s", 1.5))
         # 攒批发 TTS（2026-09-14 用户决策 v2）：完整句凑 min_chars 才发一批
         self.min_chars = int(t.get("min_sentence_chars", 40))
-        self.batcher = SentenceBatcher(self.min_chars)
+        # P10-1 首批快速通道（2026-12-06）：首批阈值独立可调，首批早发早
+        # 出声（后续批仍按 min_chars 攒韵律）；0 = 关闭（旧行为）。
+        # 详见 SentenceBatcher 类文档（sentence.py）。
+        self.first_min_chars = int(t.get("first_sentence_chars", 16))
+        self.batcher = SentenceBatcher(self.min_chars, self.first_min_chars)
         self._stream_idx = 0
         self._proc = None                # pw-cat 进程
         self._flush_flag = False
