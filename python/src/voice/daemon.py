@@ -388,6 +388,10 @@ class Daemon:
             # batcher 构建期读取，改后需重启引擎。
             "tts.first_sentence_chars": ("tts", "first_sentence_chars",
                                          num(0, 60), "restart", None),
+            # P10-2 水位化流式播放（2026-12-06）：攒满此秒音频且吞吐健康
+            # 即开播、边收边写（0=关，回整句收齐）。改后需重启引擎。
+            "tts.stream_watermark_s": ("tts", "stream_watermark_s",
+                                       num(0, 10), "restart", None),
             # 2026-09-20 P7c 前置：断句静默可调（用户反馈：说话卡壳时停顿长，
             # 450ms 偏短易截断；上限给到 3s 容忍长停顿）——Segmenter 每帧读
             # min_silence_fr，改属性即热生效，无需重启

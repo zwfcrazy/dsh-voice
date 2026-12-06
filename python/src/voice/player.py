@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import deque
 from pathlib import Path
 
 from .audio_router import AudioRouter
@@ -25,6 +26,11 @@ log = logging.getLogger("voice.player")
 
 CHUNK = 8192          # 写管道的块（48KB/s 流 → ~170ms/块）
 GAP_S = 0.12          # 句间静音
+WM_RATE_X = 1.5       # P10-2 开播吞吐门槛（表观收集速率，倍实时）
+
+
+class _PartialWriteError(RuntimeError):
+    """P10-2：水位化流写中途失败且已有音频入管道——不可重试（重放叠音）。"""
 
 
 class Speaker:
@@ -60,6 +66,14 @@ class Speaker:
         # 详见 SentenceBatcher 类文档（sentence.py）。
         self.first_min_chars = int(t.get("first_sentence_chars", 16))
         self.batcher = SentenceBatcher(self.min_chars, self.first_min_chars)
+        # P10-2 水位化流式播放（2026-12-06）：攒满此秒数音频且收集速率健康
+        # 即开播、边收边写（首包后 ~1s 出声，替代整句收齐的 ~3-6s 等待）。
+        # 0 = 关闭（回到 P7a 整句收齐）。护栏见 _synth_stream 文档。
+        self.stream_wm_s = float(t.get("stream_watermark_s", 2.0))
+        # P10-2 写序设施：_wm_lock 跨批 FIFO 写锁；_wm_tail 后台尾写者
+        # （收集完即返回，残余写入后台 drain，teardown 前 join）
+        self._wm_lock = asyncio.Lock()
+        self._wm_tail = None
         self._stream_idx = 0
         self._proc = None                # pw-cat 进程
         self._flush_flag = False
@@ -422,6 +436,8 @@ class Speaker:
         hfp 模式（P6-1）：不切 profile、不停采集——pw-cat 指向当前 HFP sink，
         麦克风保持在线（KWS 可打断）。a2dp 模式：暂停采集 → 切 A2DP → spawn。
         """
+        # P10-2：新会话清尾写者（上一会话的尾写者已在 teardown join 完毕）
+        self._wm_tail = None
         loop = asyncio.get_event_loop()
         if self.sink_mode == "hfp":
             if self._proc is not None and self._proc.returncode is None:
@@ -450,16 +466,162 @@ class Speaker:
             loop.run_in_executor(None, self.tts.synthesize_pcm, text),
             timeout=self.tts.timeout_s + 5)
 
-    async def _synth_stream(self, text: str) -> None:
-        """整句缓冲后一次性写入（2026-09-13 P7a 断播修复）。
+    async def _synth_stream(self, text: str, gap_first: bool = False) -> None:
+        """P10-2 水位化流式播放（2026-12-06，替代 P7a 的整句收齐再写）。
 
-        旧版边收边写（首音 ≈ 云端首块）：直播轮期间实测云端仅 ~1x 实时且抖动
-        （句间 3.7s→29.5s），播放裸追合成 → 句中饥饿 → 断播（monitor 取证：
-        17s 静默发往 BT）。改为整句收齐再写；句 N 播放期间句 N+1 经
-        _start_prefetch 在后台合成（见 worker 预取管线）。
+        P7a 教训（当时改整句收齐的原因）：云端掉到 ~1x 实时且抖动时，边收
+        边写会让播放裸追合成 → 句中饥饿断播（monitor 取证 17s 静默发往 BT，
+        旧版还会主动垫静音）。本方案护栏：
+          1. 水位：开播前攒满 stream_wm_s 秒音频（正常 2.5-4x 吞吐下
+             ~0.5-0.8s 攒满；出声 = 首包 ~0.7s + 水位 ~0.7s）；
+          2. 吞吐门槛：表观收集速率 ≥ WM_RATE_X 才开播——掉速窗口自动
+             退化为整句收齐再写（宁晚勿断，P7a 原则不破）；
+          3. 饥饿即等：开播后云端停供则写入自然停摆（绝不主动垫静音），
+             下一块到达即续播（听感为暂停续接，非空白灌注）；
+          4. 写锁保序（_wm_lock）：本批开播起独占写管道直至收尾——跨批
+             FIFO（管道字节序即播放序），后续批的写自然排队；
+          5. 尾写者后台化：收集完（executor 返回）即返回调用方（预取下
+             一批的收集立刻开跑，批间空隙消除）；剩余写入作为 _wm_tail
+             后台继续（drain 随播放节流，最多领先播放 ~2.7s 管道缓冲），
+             _teardown 收尾前 join。
+        stream_watermark_s = 0 → 关闭（整句收齐旧行为）。
+        中途合成失败且已有音频入管道 → _PartialWriteError（不可重试，
+        重放会叠音）；未开播即失败 → 普通异常（_synth_retry 可整体重试）。
         """
-        audio = await self._synth_collect(text)
-        await self._write(audio)
+        if self.stream_wm_s <= 0:
+            audio = await self._synth_collect(text)
+            async with self._wm_lock:
+                if gap_first:
+                    audio = b"\x00" * int(self.rate * 2 * GAP_S) + audio
+                await self._write(audio)
+            return
+        wm_bytes = int(self.stream_wm_s * self.rate * 2)
+        loop = asyncio.get_event_loop()
+        chunks: deque = deque()          # executor 线程 → writer 协程
+        evt = asyncio.Event()
+        finished = [False]               # 收集结束（executor 返回后置位）
+        wrote = [False]                  # 已有音频入管道（失败分类用）
+        written = [0]                    # 本批累计字节（日志用）
+        fed = [0]                        # on_chunk 累计喂入（零音频判定）
+
+        def on_chunk(pcm: bytes) -> None:
+            if self._stop_flag:
+                raise RuntimeError("stopped")
+            fed[0] += 1
+            chunks.append(pcm)
+            loop.call_soon_threadsafe(evt.set)
+
+        def rate_ok(buf: bytearray, first_at: float) -> bool:
+            """表观收集速率 ≥ WM_RATE_X 倍实时（首块后 0.3s 内不判）。"""
+            elapsed = time.monotonic() - first_at
+            if elapsed < 0.3:
+                return False
+            return len(buf) / max(elapsed, 0.01) >= WM_RATE_X * self.rate * 2
+
+        async def writer() -> None:
+            buffered = bytearray()
+            first_at = 0.0
+            try:
+                # ---- 阶段一（无锁）：攒水位（收集并行进行） ----
+                while not self._stop_flag:
+                    while chunks:
+                        c = chunks.popleft()
+                        buffered += c
+                        written[0] += len(c)
+                        if not first_at:
+                            first_at = time.monotonic()
+                    if finished[0] or (len(buffered) >= wm_bytes
+                                       and rate_ok(buffered, first_at)):
+                        break
+                    try:
+                        await asyncio.wait_for(evt.wait(), 0.1)
+                    except asyncio.TimeoutError:
+                        pass
+                    evt.clear()
+                if self._stop_flag:
+                    return
+                # ---- 阶段二（锁内）：开播（含 gap）后边收边写直到收尾 ----
+                async with self._wm_lock:
+                    if buffered or chunks:
+                        if gap_first:
+                            await self._write(b"\x00" * int(self.rate * 2 * GAP_S))
+                        if buffered:
+                            await self._write(bytes(buffered))
+                            wrote[0] = True
+                            buffered.clear()
+                        while not self._stop_flag:
+                            while chunks:
+                                c = chunks.popleft()
+                                buffered += c
+                                written[0] += len(c)
+                            if buffered:
+                                await self._write(bytes(buffered))
+                                wrote[0] = True
+                                buffered.clear()
+                            if finished[0] and not chunks:
+                                return
+                            try:
+                                await asyncio.wait_for(evt.wait(), 0.1)
+                            except asyncio.TimeoutError:
+                                pass
+                            evt.clear()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                log.warning("tts 水位 writer 异常: %s", e)
+
+        self.synthesizing = True
+        t0 = time.monotonic()
+        wtask = asyncio.ensure_future(writer())
+        try:
+            await asyncio.wait_for(
+                loop.run_in_executor(None, self.tts.synthesize_stream, text, on_chunk),
+                timeout=self.tts.timeout_s + 5)
+        except Exception:
+            # 失败：先让 writer 把已到的块刷进管道（保住已播内容），
+            # 再按是否已写入分类（Partial=不可重试 / 普通=可整体重试）
+            finished[0] = True
+            evt.set()
+            self.synthesizing = False
+            try:
+                await asyncio.wait_for(asyncio.shield(wtask), 10.0)
+            except (asyncio.TimeoutError, Exception):  # noqa: BLE001
+                wtask.cancel()
+            if wrote[0]:
+                raise _PartialWriteError(
+                    "水位化流写中途失败（已入管道，跳过重试防叠音）") from None
+            raise
+        # 成功：零音频按失败处理（可重试）
+        if fed[0] == 0:
+            finished[0] = True
+            evt.set()
+            self.synthesizing = False
+            wtask.cancel()
+            raise RuntimeError("cosyvoice 无音频输出")
+        # 成功：尾写者后台继续（锁内 drain 随播放节流），立即返回——
+        # 调用方（worker）随即开跑下一批的预取收集，批间空隙消除
+        finished[0] = True
+        evt.set()
+        self.synthesizing = False
+        t_collect = time.monotonic() - t0
+        if not wtask.done():
+            self._wm_tail = wtask
+        log.info("tts/synth-wm collect=%.1fs audio=%.1fs tail=%s %s",
+                 t_collect, written[0] / (self.rate * 2),
+                 "bg" if not wtask.done() else "-", text[:20])
+
+    async def _join_wm_tail(self, timeout: float = 15.0) -> None:
+        """等尾写者写完（teardown 关 stdin 前调用；stop 时 writer 自退）。"""
+        t = self._wm_tail
+        self._wm_tail = None
+        if t is None or t.done():
+            return
+        try:
+            await asyncio.wait_for(asyncio.shield(t), timeout)
+        except asyncio.TimeoutError:
+            log.warning("tts 水位尾写者 %ss 未收（音频可能截尾）", timeout)
+        except Exception as e:  # noqa: BLE001
+            log.warning("tts 水位尾写者异常: %s", e)
 
     async def _synth_collect(self, text: str) -> bytes:
         """合成一句并收集完整音频（不写入）——预取管线复用。"""
@@ -489,7 +651,8 @@ class Speaker:
                  text[:20])
         return audio
 
-    async def _synth_retry(self, text: str, *, first_stream: bool, tag: str) -> bytes | None:
+    async def _synth_retry(self, text: str, *, first_stream: bool, tag: str,
+                           gap_first: bool = False) -> bytes | None:
         """合成重试兜底（2026-10-06 播报缺句事故）。
 
         cosyvoice WS 握手超时等瞬时故障原本在三处消费点被"跳过"直接丢句
@@ -497,7 +660,10 @@ class Speaker:
         重试可救回。首试可走流式（first_stream，首包延迟优先），失败后退
         化为整段收集；打断（stop/flush）在每轮退避前检查可随时放弃。
         全部失败返回 None（调用方跳过该句并广播 tts/error）；
-        返回 b'' 表示流式首试已写入、无需再写。"""
+        返回 b'' 表示流式首试已写入、无需再写。
+        P10-2：_PartialWriteError（已入管道后失败）不重试——重放会叠音；
+        已播的部分保住，句子截断即截断（罕见路径，post-DNS 后合成失败
+        本身就罕见）。"""
         delays = (1.5, 4.0, 8.0)
         last: Exception | None = None
         for attempt in range(1 + len(delays)):
@@ -509,9 +675,14 @@ class Speaker:
                 await asyncio.sleep(delays[attempt - 1])
             try:
                 if attempt == 0 and first_stream:
-                    await self._synth_stream(text)
+                    await self._synth_stream(text, gap_first=gap_first)
                     return b""
                 return await self._synth_collect(text)
+            except _PartialWriteError as e:
+                log.error("tts 流写中途失败（%s，句子截断——不重试防叠音）: %s", tag, e)
+                await self.hub.broadcast({"type": "tts/error",
+                                          "error": f"partial write: {e}"[:160]})
+                return None
             except Exception as e:  # noqa: BLE001
                 last = e
         log.error("tts 合成重试耗尽（%s，跳过该句——内容丢失）: %s", tag, last)
@@ -585,6 +756,9 @@ class Speaker:
             self._bytes_written += len(pcm[i:i + CHUNK])
 
     async def _teardown(self, interrupted: bool, total: int = 0) -> None:
+        # P10-2：水位尾写者先收（残余块写完管道再关 stdin，防截尾；
+        # stop 时 writer 自退——join 秒回）
+        await self._join_wm_tail()
         proc, self._proc = self._proc, None
         if proc is not None:
             if not interrupted and proc.stdin is not None:
@@ -663,17 +837,22 @@ class Speaker:
                     await self._teardown(self._stop_flag, total=1)
                     continue
 
-                # ---- 建会话 → 流式合成边到边写（首音 ≈ 云端首块到达） ----
+                # ---- 建会话 → 水位化流式合成边收边写（P10-2：攒够水位即出声） ----
                 i, n, text = item
                 await self.hub.broadcast({"type": "tts/start", "i": i, "n": n,
                                           "text": text})
                 await self._start_session()
                 self._last_sentence_at = time.time()
-                audio = await self._synth_retry(text, first_stream=False, tag=f"first i={i}")
+                # P10-2：首项也走流式自写（first_stream=True）——首批出声
+                # 提前 2-3s；返回 b'' = 已自写，非空 = 重试/关闭档退化为
+                # 整句收集的结果，需显式写。
+                audio = await self._synth_retry(text, first_stream=True, tag=f"first i={i}")
                 if audio is None:
                     await self._teardown(self._stop_flag, total=1)
                     continue
-                await self._write(audio)
+                if audio:   # 重试/关闭档退化为整句：显式写（首批无 gap）
+                    async with self._wm_lock:
+                        await self._write(audio)
                 # 首句在写：立刻预取下一句（若文本已到）——句 N 播放期间
                 # 句 N+1 后台合成，消除"播完才开合成"的句间空隙
                 prefetch = self._try_start_prefetch()
@@ -702,8 +881,11 @@ class Speaker:
                         await self.hub.broadcast({"type": "tts/start", "i": j, "n": m,
                                                   "text": jtext})
                         try:
-                            await self._write(b"\x00" * int(self.rate * 2 * GAP_S))
-                            await self._write(audio)
+                            # 整批预取音频：锁内 gap+整写（与水位 writer 跨批保序）
+                            async with self._wm_lock:
+                                await self._write(
+                                    b"\x00" * int(self.rate * 2 * GAP_S))
+                                await self._write(audio)
                         except Exception as e:  # noqa: BLE001
                             log.warning("tts 句播放失败（跳过）: %s", e)
                         session_items.append((j, m, jtext))
@@ -734,13 +916,17 @@ class Speaker:
                     await self.hub.broadcast({"type": "tts/start", "i": j, "n": m,
                                               "text": jtext})
                     audio = await self._synth_retry(jtext, first_stream=True,
-                                                    tag=f"i={j}")
+                                                    tag=f"i={j}", gap_first=True)
                     if audio is None:
                         continue
                     try:
-                        await self._write(b"\x00" * int(self.rate * 2 * GAP_S))
+                        # b''（水位流式）路径的 gap 已由 writer 首写（保序）；
+                        # 这里只处理整句回退（重试/wm 关闭档）的显式写
                         if audio:
-                            await self._write(audio)
+                            async with self._wm_lock:
+                                await self._write(
+                                    b"\x00" * int(self.rate * 2 * GAP_S))
+                                await self._write(audio)
                     except Exception as e:  # noqa: BLE001
                         log.warning("tts 句播放失败（跳过）: %s", e)
                     session_items.append(nxt)
