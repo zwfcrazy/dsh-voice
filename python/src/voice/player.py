@@ -65,7 +65,14 @@ class Speaker:
         # 出声（后续批仍按 min_chars 攒韵律）；0 = 关闭（旧行为）。
         # 详见 SentenceBatcher 类文档（sentence.py）。
         self.first_min_chars = int(t.get("first_sentence_chars", 16))
-        self.batcher = SentenceBatcher(self.min_chars, self.first_min_chars)
+        # P10-4 英语按词计（2026-12-06）：拉丁语系 40 字符只是一句短话
+        # （~3-4s 音频），而英语 TTS 吞吐仅 1.0-1.3x → 短批无余量 → 句间
+        # 5.8-6.5s 停顿。改按单词数攒批（18 词 ≈ 2-3 句、8-12s 音频，
+        # 与中文批时长对齐）。语言口径由批内容 CJK 占比自动判定。
+        self.min_words = int(t.get("min_sentence_words", 26))
+        self.first_min_words = int(t.get("first_sentence_words", 16))
+        self.batcher = SentenceBatcher(self.min_chars, self.first_min_chars,
+                                       self.min_words, self.first_min_words)
         # P10-2 水位化流式播放（2026-12-06）：攒满此秒数音频且收集速率健康
         # 即开播、边收边写（首包后 ~1s 出声，替代整句收齐的 ~3-6s 等待）。
         # 0 = 关闭（回到 P7a 整句收齐）。护栏见 _synth_stream 文档。

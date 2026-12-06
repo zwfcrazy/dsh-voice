@@ -125,33 +125,73 @@ class SentenceBatcher:
     文本攒批天然重叠（worker 的 prefetch 管线见 player），后续批仍按
     min_chars 攒韵律。设 0 = 关闭（回到旧行为）。延迟账（实测
     2026-12-06）：40 字首批在 qwen ~2.9x 吞吐下收齐要 ~3-6s 才开播；
-    16-26 字首批只要 ~1-2.5s。代价：首批音频短（~4-7s），后续批若
+    16-26 字首批只要 ~1-2.5s。代价是首批音频短（~4-7s），后续批若
     追不上会露一次 ~1-2s 句间停顿（远好于让用户干等 3-6s）。
+
+    P10-4 英语按词计（2026-12-06，用户反馈"英语断句太短、TTS 来不及
+    反应"）：字符数对拉丁语系失真——40 字符英语只是"On sunny days he
+    sat back"，约 3-4s 音频；而 40 个汉字是 2-3 句、8-12s 音频。实测
+    英语 TTS 吞吐仅 1.0-1.3x（中文 2.5-2.9x），短批没有缓冲余量 →
+    每批现场合成 → 句间 5.8-6.5s 停顿。故拉丁语系改用**单词数**计：
+    min_words（默认 26 ≈ 2-3 句、8-12s 音频，与中文批时长对齐）/
+    first_min_words（默认 10）。关键：英语单句就 12-13 词、60+ 字符，
+    任何"单句即超阈值"的种子阈值都会退化成一句一批——min_words 必须
+    高于典型单句词数（实测 6-13 词），26 词让 2-3 句合并成批，才有
+    缓冲余量。计量单位按批内容自动判定（CJK 字符占比 ≥ 50% 走字符
+    阈值，否则走词阈值），中英混说取占比多数，无需配置切换。
     """
 
-    def __init__(self, min_chars: int = 40, first_min_chars: int = 16):
+    _CJK = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
+
+    def __init__(self, min_chars: int = 40, first_min_chars: int = 16,
+                 min_words: int = 26, first_min_words: int = 16):
         self.min_chars = min_chars
         self.first_min_chars = first_min_chars
+        self.min_words = min_words
+        self.first_min_words = first_min_words
         self._buf: list[str] = []
-        self._n = 0
+        self._n = 0          # 字符口径累计（含所有语言）
+        self._w = 0          # 单词口径累计（拉丁单词数）
+        self._cjk = 0        # 累计 CJK 字符数（占比判定用）
         self._emitted = 0    # 已出批数；0 = 首批未出（快速通道判据）
+
+    @classmethod
+    def _words(cls, s: str) -> int:
+        """拉丁单词数：连续字母/数字（含内部 ' ’ . 连接）算 1 词。
+        'don't' 算 1、'3.14' 算 1、'example.com' 算 1（小数/域名不虚增）。"""
+        return len(re.findall(r"[A-Za-z0-9]+(?:['’.][A-Za-z0-9]+)*", s))
+
+    def _measure(self, s: str) -> tuple[int, int, int]:
+        """(字符数, 单词数, CJK 字符数)。"""
+        return len(s), self._words(s), len(self._CJK.findall(s))
 
     def add(self, sentences: list[str]) -> list[str]:
         """加入完整句；达到当前批阈值立即输出一批（0 或 1 批）。"""
         self._buf.extend(sentences)
-        self._n += sum(len(s) for s in sentences)
-        threshold = (self.first_min_chars if self._emitted == 0
-                     and self.first_min_chars else self.min_chars)
-        if self._n >= threshold:
-            return self.flush()
-        return []
+        for s in sentences:
+            n, w, c = self._measure(s)
+            self._n += n
+            self._w += w
+            self._cjk += c
+        first = self._emitted == 0
+        # 语言口径：CJK 字符占比 ≥ 50% 按字符计，否则按词计
+        cjk_mode = self._cjk * 2 >= self._n
+        if cjk_mode:
+            threshold = (self.first_min_chars if first and self.first_min_chars
+                         else self.min_chars)
+            reached = bool(threshold) and self._n >= threshold
+        else:
+            threshold = (self.first_min_words if first and self.first_min_words
+                         else self.min_words)
+            reached = bool(threshold) and self._w >= threshold
+        return self.flush() if reached else []
 
     def flush(self) -> list[str]:
         """强制输出待发内容（流结束/空闲兜底用）；无内容返回空表。"""
         if not self._buf:
             return []
         out = ["".join(self._buf)]
-        self._buf, self._n = [], 0
+        self._buf, self._n, self._w, self._cjk = [], 0, 0, 0
         self._emitted += 1
         return out
 

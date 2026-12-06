@@ -388,6 +388,13 @@ class Daemon:
             # batcher 构建期读取，改后需重启引擎。
             "tts.first_sentence_chars": ("tts", "first_sentence_chars",
                                          num(0, 60), "restart", None),
+            # P10-4 英语按词计（2026-12-06）：拉丁语系按单词数攒批
+            # （字符数对英语失真：40 字符 ≈ 一句短话 ~3-4s 音频）。
+            # 0 = 关闭按词口径（回纯字符计）。改后需重启引擎。
+            "tts.min_sentence_words": ("tts", "min_sentence_words",
+                                       num(0, 80), "restart", None),
+            "tts.first_sentence_words": ("tts", "first_sentence_words",
+                                         num(0, 40), "restart", None),
             # P10-2 水位化流式播放（2026-12-06）：攒满此秒音频且吞吐健康
             # 即开播、边收边写（0=关，回整句收齐）。改后需重启引擎。
             "tts.stream_watermark_s": ("tts", "stream_watermark_s",
