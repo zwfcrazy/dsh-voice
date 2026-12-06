@@ -149,6 +149,10 @@ class VoiceLoop:
         self.listening_max_s = float(lc.get("listening_max_s", 30))
         self.think_timeout_s = float(lc.get("think_timeout_s", 60))
         self.followup_window_s = float(lc.get("followup_window_s", 8))
+        # P9-3 旁人过滤（2026-12-06）：模型按提示词约定对"不是对我说的"段
+        # 只回该标记；引擎识别后静默跳过 TTS、回 followup 倾听（对话不断）。
+        # 提示词侧的约定见 voice-agents.json 的 agent.prompt（无约定则本逻辑惰性）。
+        self.bystander_marker = str(lc.get("bystander_marker", "（旁人）")).strip()
         # 工具过渡语（P7c：tool/call 时播预合成话术，替代纯垫乐的"无解释等待"；
         # 只对慢工具播（web_search 秒~十几秒），voice_volume 类本地快工具不播）
         self.tool_filler = bool(lc.get("tool_filler", True))
@@ -480,6 +484,14 @@ class VoiceLoop:
         first = True
         reply_buf: list[str] = []
         live = (THINKING, SPEAKING)   # 正常转移 thinking→speaking 不算终结
+        # P9-3 旁人过滤：前缀悬置法——chunk 流式到达，只有当累计文本恰好
+        # 等于标记（"（旁人）"）才判旁人轮。悬置期间文本不喂 TTS（最多悬
+        # len(marker) 个字符，普通回复首个 chunk 即分叉，零额外延迟）；
+        # 分叉即冲刷悬置文本恢复直通。旁人轮：全程不喂 → 无 tts/synth，
+        # 收尾走 _finish_reply_turn 的 followup 路径（静默回倾听，对话不断）。
+        pending = ""
+        bystander = False
+        mk = self.bystander_marker
         try:
             await self.speaker.stream_begin()
             async for chunk in self.agent.reply(text, on_tool=self._on_tool):
@@ -490,8 +502,25 @@ class VoiceLoop:
                     first = False
                 reply_buf.append(chunk)
                 self._turn_reply_chars += len(chunk)
+                if bystander:
+                    continue            # 标记命中后的余文一律吞（约定只回标记）
+                cand = (pending + chunk).strip().rstrip("。！？!?，,、")
+                if cand == mk:
+                    bystander = True
+                    pending = ""
+                    log.info("loop: 旁人轮（标记命中，静默跳过 TTS）")
+                    continue
+                if cand and mk.startswith(cand):
+                    pending += chunk    # 仍是标记前缀：悬置待下一 chunk 判定
+                    continue
+                if pending:             # 悬置过但已分叉：冲刷后直通
+                    await self.speaker.stream_feed(pending)
+                    pending = ""
                 await self.speaker.stream_feed(chunk)
-            if self.asr is not None and reply_buf:
+            if pending:                 # 流尽仍悬置（残缺前缀）：当正文冲刷
+                await self.speaker.stream_feed(pending)
+                pending = ""
+            if self.asr is not None and reply_buf and not bystander:
                 try:
                     self.asr.note_reply("".join(reply_buf))   # 回复入滑窗
                 except Exception:  # noqa: BLE001
@@ -503,6 +532,11 @@ class VoiceLoop:
                 await self.speaker.stream_end()
                 self._to(IDLE, "agent-empty")
                 return
+            if bystander:
+                # 思考期垫乐靠首次写音频接棒停止，旁人轮无音频 → 显式停。
+                # stream_end 无文本入队（n_tail=0）→ 走下方自行结算路径。
+                asyncio.ensure_future(self.speaker.music_stop())
+                self._outcome_override = "bystander"
             n_tail = await self.speaker.stream_end()   # 残句入队；tts/* 事件驱动后续
             if n_tail == 0 and self.state == THINKING:
                 # tool-wait 中流已尽（工具后无更多文本）：不会再有 tts 事件
