@@ -20,6 +20,8 @@ import logging
 import re
 import time
 
+from .player import _looks_like_network_error   # P11-1：断网判据（ASR+TTS 共用）
+
 log = logging.getLogger("voice.loop")
 
 IDLE = "idle"
@@ -31,6 +33,7 @@ SPEAKING = "speaking"      # TTS 播报中（tts/done 驱动收尾）
 
 # 话术（合成走主链路；断网时 Speaker 兜底播 net-unavailable 预合成文件）
 PHRASE_ASR_ERR = "语音识别暂时不可用，请稍后再试。"
+PHRASE_ASR_ERR_OFFLINE = "网络不可用，请稍后再试。"   # P11-1：断网时只用预合成，不合成
 PHRASE_AGENT_TIMEOUT = "我遇到了问题，请稍后再试。"
 PHRASE_AGENT_ERR = "我遇到了问题，请稍后再试。"
 
@@ -203,7 +206,7 @@ class VoiceLoop:
         elif t == "asr/final":
             self._ev_asr_final(msg)
         elif t == "asr/error":
-            self._ev_asr_error()
+            self._ev_asr_error(msg.get("error") or None)
         elif t == "tts/start":
             self._ev_tts_start()
         elif t == "tts/done":
@@ -370,11 +373,19 @@ class VoiceLoop:
                 pass
         self._agent_task = asyncio.ensure_future(self._agent_run(text))
 
-    def _ev_asr_error(self) -> None:
+    def _ev_asr_error(self, error: str | None = None) -> None:
         if self.state not in (WOKEN, LISTENING, TRANSCRIBING):
             return
         # 判据 5：播报不可用回 idle（断网时 Speaker 兜底播预合成 net-unavailable）
-        asyncio.ensure_future(self._speak_then_idle(PHRASE_ASR_ERR, "asr-error"))
+        # P11-1：断网类故障时错误播报也不能走云端 TTS（2026-12-13 两次断链
+        # 各死寂 13s）——改用预合成话术直读缓存，只读离线路径。
+        offline = _looks_like_network_error(error)
+        if offline:
+            log.info("asr-error 判为断网（%r）：播预合成话术，不走云端 TTS",
+                     (error or "")[:80])
+        asyncio.ensure_future(self._speak_then_idle(
+            PHRASE_ASR_ERR_OFFLINE if offline else PHRASE_ASR_ERR,
+            "asr-error", offline=offline))
 
     def _ev_tts_start(self) -> None:
         if self.state == THINKING:
@@ -560,16 +571,19 @@ class VoiceLoop:
             self._agent_task.cancel()
         self._agent_task = None
 
-    async def _speak_then_idle(self, phrase: str, outcome: str) -> None:
+    async def _speak_then_idle(self, phrase: str, outcome: str,
+                               offline: bool = False) -> None:
         """错误播报：完成后结算 turn 并回 idle（不进 followup，判据 3/5）。
 
         turn 的 outcome 由 outcome 参数带入（tts 收尾事件统一结算，
         保证每轮恰好一条 turn/end）。
+        P11-1：offline=True 时只读预合成缓存（缓存缺也立即结算回 idle，
+        不再经历 云端失败 → 1.5/4/8s 退避 → 放弃 的 13 秒死寂）。
         """
         self._idle_after_speak = True
         self._outcome_override = outcome
         self._to(SPEAKING, "error-speak")
-        n = await self.speaker.speak(phrase)
+        n = await self.speaker.speak(phrase, offline=offline)
         if n == 0:
             self._idle_after_speak = False
             self._end_turn(outcome)

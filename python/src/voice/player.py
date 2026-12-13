@@ -33,6 +33,56 @@ class _PartialWriteError(RuntimeError):
     """P10-2：水位化流写中途失败且已有音频入管道——不可重试（重放叠音）。"""
 
 
+_NET_ERR_TEXT = ("name resolution", "name or service not known",
+                 "network is unreachable", "network is down",
+                 "getaddrinfo", "temporary failure", "nodename nor servname",
+                 "connection reset", "connection refused", "timed out",
+                 "eof occurred", "broken pipe")
+_NET_ERR_TYPES = (TimeoutError, asyncio.TimeoutError, ConnectionError)
+
+
+def _slug(text: str) -> str:
+    """句子 → 预合成缓存 key（net-unavailable / sorry / ok / bye）。"""
+    import re
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+
+
+def _looks_like_network_error(exc: BaseException | str | None) -> bool:
+    """P11-1：ASR 失败与该错误播报的 TTS 共用此判据——是否断网类故障。
+
+    断网时错误播报**本身也要走云端 TTS**，2026-12-13 两次 WiFi 断链各
+    死寂 13s 就是这个死循环（见 tests/test_offline_phrase.py 文档）。
+    loop 用它决定改播预合成话术（Speaker.speak(..., offline=True)）。
+    入参可以是异常对象（进程内调用），也可以是事件里的错误文案
+    （跨 hub 传递已按 str(exc) 截断；URLError 会带上 Errno -3 与
+    "Temporary failure in name resolution" 字样，gaierror 亦然）。
+    判定故意偏宽：断网那一刻网络类故障几乎必然出现，真误判最坏也只是
+    退化成旧行为（走云端、失败后兜底），而漏判的代价是静默空等。
+    """
+    if exc is None:
+        return False
+    if isinstance(exc, str):
+        text = exc.lower()
+        return bool(text.strip()) and any(k in text for k in _NET_ERR_TEXT)
+    import socket
+    from urllib.error import URLError
+    if isinstance(exc, (socket.gaierror, URLError)):
+        return True
+    seen: set[int] = set()
+    e: BaseException | None = exc
+    while e is not None and id(e) not in seen:
+        seen.add(id(e))
+        if isinstance(e, _NET_ERR_TYPES):
+            return True
+        if isinstance(e, OSError) and e.errno in (101, 102, 103, 110, 111, 113):
+            return True
+        text = f"{type(e).__name__} {e}".lower()
+        if any(k in text for k in _NET_ERR_TEXT):
+            return True
+        e = e.__cause__ or e.__context__
+    return False
+
+
 class Speaker:
     def __init__(self, cfg: dict, hub, pause_hook=None, resume_hook=None):
         self.cfg = cfg
@@ -114,14 +164,35 @@ class Speaker:
     def start(self) -> None:
         self._worker_task = asyncio.get_event_loop().create_task(self._worker())
 
-    async def speak(self, text: str) -> int:
+    async def speak(self, text: str, offline: bool = False) -> int:
         sents = split_sentences(strip_markdown(text), self.max_chars)
         if not sents:
             return 0
+        if offline:
+            return await self._speak_cached(sents)
         self._flush_flag = False
         for i, s in enumerate(sents, 1):
             await self.queue.put((i, len(sents), s))
         return len(sents)
+
+    async def _speak_cached(self, sents: list[str]) -> int:
+        """P11-1：断网话术只走预合成缓存，绝不发起云端合成。
+
+        返回实际入队的句数；缓存全缺返回 0（**不抛**——调用方据此直接
+        结算本轮，而不是再等 1.5+4+8s 的退避）。key 取句子的 slug 形态
+        （net-unavailable / sorry / ok / bye），见 scripts/tts-cache.py。
+        """
+        queued = 0
+        for s in sents:
+            slug = _slug(s)
+            pcm = self._phrase_pcm(slug) if slug else None
+            if pcm is None:
+                log.warning("offline 话术无预合成缓存（跳过）: %r", s[:40])
+                continue
+            self._flush_flag = False
+            await self.queue.put({"kind": "beep", "pcm": pcm})   # beep：播完即拆会话，不进 followup
+            queued += 1
+        return queued
 
     async def stop(self) -> None:
         """立即停止：杀 pw-cat（声音随进程死亡即停，~ms 级）+ 清队列。"""

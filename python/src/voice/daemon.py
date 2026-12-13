@@ -929,9 +929,11 @@ class Daemon:
             log.info("asr/final dur=%dms api=%dms %r",
                      dur_ms, res["latency_ms"], res["text"][:50])
         except Exception as e:  # noqa: BLE001
+            # P11-1：带上异常类名——loop 据此判定"断网类"并改播预合成话术
+            # （2026-12-13 断链事故：错误播报本身走云端 TTS 也失败 → 13s 死寂）
             await self.hub.broadcast({
                 "type": "asr/error", "t": round(ts_wall - self.t0_wall, 3),
-                "ts": ts_wall, "error": str(e)[:200]})
+                "ts": ts_wall, "error": str(e)[:200], "exc_type": type(e).__name__})
             log.warning("asr failed: %s", e)
         finally:
             self._asr_inflight = False
