@@ -84,6 +84,9 @@ def _looks_like_network_error(exc: BaseException | str | None) -> bool:
 
 
 class Speaker:
+    # P11-4：合成不可用时按序尝试的本地预合成素材（assets/tts-cache/*.wav）
+    _FALLBACK_KEYS = ("net-unavailable", "sorry")
+
     def __init__(self, cfg: dict, hub, pause_hook=None, resume_hook=None):
         self.cfg = cfg
         self.hub = hub
@@ -538,6 +541,29 @@ class Speaker:
         data = wav.read_bytes()
         return data[44:] if data[:4] == b"RIFF" else None
 
+    async def _play_local_fallback(self) -> bool:
+        """P11-4：合成失败时播本地预合成兜底（不联网、不重试）。
+
+        优先 net-unavailable（最贴切），退其次 sorry。已在会话内则直接写
+        管道；未建会话则建一条再写。返回是否真的写了音频。
+        """
+        for key in self._FALLBACK_KEYS:
+            pcm = self._phrase_pcm(key)
+            if pcm is None:
+                continue
+            try:
+                if self._proc is None or self._proc.returncode is not None:
+                    await self._start_session()
+                await self._write(pcm)
+                log.info("tts/local-fallback %s %dB audio=%.1fs",
+                         key, len(pcm), len(pcm) / (self.rate * 2))
+                return True
+            except Exception as e:  # noqa: BLE001
+                log.warning("tts/local-fallback %s 播放失败: %s", key, e)
+        log.warning("tts/local-fallback 无可用素材（%s 都缺）",
+                    "/".join(self._FALLBACK_KEYS))
+        return False
+
     async def _synth(self, text: str) -> bytes:
         loop = asyncio.get_event_loop()
         return await asyncio.wait_for(
@@ -701,6 +727,10 @@ class Speaker:
         except Exception as e:  # noqa: BLE001
             log.warning("tts 水位尾写者异常: %s", e)
 
+    async def _backoff_sleep(self, seconds: float) -> None:
+        """退避等待（单测替换此方法即可压掉等待，不影响其它 sleep）。"""
+        await asyncio.sleep(seconds)
+
     async def _synth_collect(self, text: str) -> bytes:
         """合成一句并收集完整音频（不写入）——预取管线复用。"""
         loop = asyncio.get_event_loop()
@@ -741,7 +771,13 @@ class Speaker:
         返回 b'' 表示流式首试已写入、无需再写。
         P10-2：_PartialWriteError（已入管道后失败）不重试——重放会叠音；
         已播的部分保住，句子截断即截断（罕见路径，post-DNS 后合成失败
-        本身就罕见）。"""
+        本身就罕见）。
+        P11-4（2026-12-13）：**断网类失败不再走退避**——DNS 挂掉时退避
+        1.5+4+8s 多半还是失败（2026-12-13 两次 WiFi 断链各空转 13s，
+        期间硬盘上的 net-unavailable.wav 一直没用）。网络类错误首次即
+        判死，返回 None 前由调用方改播本地兜底；非网络类（握手超时等
+        瞬时故障）仍保留退避重试，因为那类确实秒~分钟级自愈。
+        """
         delays = (1.5, 4.0, 8.0)
         last: Exception | None = None
         for attempt in range(1 + len(delays)):
@@ -750,7 +786,7 @@ class Speaker:
             if attempt:
                 log.warning("tts 合成重试 %d/%d（%s，退避 %.1fs后）: %s",
                             attempt, len(delays), tag, delays[attempt - 1], last)
-                await asyncio.sleep(delays[attempt - 1])
+                await self._backoff_sleep(delays[attempt - 1])
             try:
                 if attempt == 0 and first_stream:
                     await self._synth_stream(text, gap_first=gap_first)
@@ -763,6 +799,11 @@ class Speaker:
                 return None
             except Exception as e:  # noqa: BLE001
                 last = e
+                # P11-4：断网时退避救不回来（DNS 不可达 = 云端不可达）。
+                # 立即判死，把时间让给本地兜底音频出声。
+                if _looks_like_network_error(e):
+                    log.warning("tts 合成失败且判为断网（%s）：跳过退避，走本地兜底", tag)
+                    break
         log.error("tts 合成重试耗尽（%s，跳过该句——内容丢失）: %s", tag, last)
         await self.hub.broadcast({"type": "tts/error",
                                   "error": f"synth retry exhausted: {last}"[:160]})
@@ -926,7 +967,12 @@ class Speaker:
                 # 整句收集的结果，需显式写。
                 audio = await self._synth_retry(text, first_stream=True, tag=f"first i={i}")
                 if audio is None:
-                    await self._teardown(self._stop_flag, total=1)
+                    # P11-4：整句合成不回来时，别让这一轮彻底没声——先播一句
+                    # 本地兜底（"网络不可用"等预合成话术），再收尾。会话刚建好，
+                    # 空闲管道正是本地音频该用的地方。
+                    played = await self._play_local_fallback()
+                    log.info("tts 首句失败，本地兜底：%s", "已播" if played else "无可用素材")
+                    await self._teardown(self._stop_flag, total=1 if played else 0)
                     continue
                 if audio:   # 重试/关闭档退化为整句：显式写（首批无 gap）
                     async with self._wm_lock:
@@ -951,7 +997,11 @@ class Speaker:
                             audio = await self._synth_retry(jtext, first_stream=False,
                                                             tag=f"prefetch i={j}")
                             if audio is None:
-                                continue
+                                # P11-4：后续句也拿不回来时，整轮已经在播了，
+                                # 与其静默吞掉，直接收尾并交回上层（loop 会
+                                # 结算本轮）；不再插入兜底话术打断已播内容。
+                                log.warning("tts 后续句合成失败（i=%d），本轮收尾", j)
+                                break
                         gap_ms = round((time.time() - self._last_sentence_at) * 1000)
                         self._last_sentence_at = time.time()
                         log.info("tts/sentence i=%d gap=%dms(pref) %s", j, gap_ms,
