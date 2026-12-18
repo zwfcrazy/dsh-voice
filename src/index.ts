@@ -547,10 +547,24 @@ async function importCompactionBasic(): Promise<any> {
   const { createRequire } = await import('node:module')
   const { pathToFileURL } = await import('node:url')
   const os = await import('node:os')
-  const bases = [
+  const fsSync = await import('node:fs')
+  const path = await import('node:path')
+  const bases: string[] = []
+  try {
+    if (process.argv[1]) {
+      const realEntry = fsSync.realpathSync(process.argv[1])
+      // e.g. .../node_modules/@deepseek-ai/dsh/lib/bin.js -> .../node_modules/@deepseek-ai/dsh/node_modules/ and .../node_modules/
+      const dshRoot = path.resolve(path.dirname(realEntry), '..')
+      bases.push(path.join(dshRoot, 'node_modules') + path.sep)
+      bases.push(path.resolve(dshRoot, '..', '..') + path.sep)
+    }
+  } catch (e) {}
+  const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+  bases.push(
+    path.join(dshHome, 'profiles', 'node_modules') + path.sep,
     '/usr/lib/node_modules/@deepseek-ai/dsh/node_modules/',
     os.homedir() + '/.dsh/profiles/node_modules/',
-  ]
+  )
   for (const base of bases) {
     try {
       const req = createRequire(base + 'index.js')
@@ -582,9 +596,12 @@ async function armCompaction(retry = true): Promise<void> {
     // 子 fiber 提供的服务对祖先 ctx.get 不可见（isolate 链只向下），不能走 ctx.get。
     const host = {
       name: 'dsh-voice-compaction',
-      inject: ['llm', 'tokenMeter', 'sessions'],
+      inject: Array.isArray(Engine?.inject) ? Engine.inject : ['llm', 'tokenMeter', 'sessions'],
       apply(c: any) {
         compactionEngineInstance = new Engine(c, cfg)
+        compactionArmRetries = 0
+        compactionError = ''
+        console.log('dsh-voice: compaction 引擎已挂载 (threshold=' + cfg.thresholdRatio + ')')
       },
     }
     compactionFiber = ctxRef.plugin(host)
@@ -1025,7 +1042,7 @@ export function apply(ctx: Context): void {
     // without inject"。判别：本插件 fiber 上 ctx.webServer 直接可达。绕道
     // ctx.root.connection（root 纤维链可解析），通道注册归 root fiber（本插件
     // 常驻，卸载不撤可接受）。0.1 无此检查，双版本同码。
-    ctx.effect(() => (ctx as any).root.connection.rpc.handle('/dsh-voice', async (endpoint: string, _payload: any) => {
+    ctx.effect(() => connection.rpc.handle('/dsh-voice', async (endpoint: string, _payload: any) => {
       if (endpoint === 'status') {
         const st = await engineState()
         if (st && st.offline) {
